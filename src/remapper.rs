@@ -1,7 +1,10 @@
 use crate::mapping::*;
 use anyhow::*;
 use evdev_rs::{Device, DeviceWrapper, GrabMode, InputEvent, ReadFlag, TimeVal, UInputDevice};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -233,12 +236,66 @@ impl RemapEngine {
         self.suppressed_until_released
             .retain(|k| self.input_state.contains_key(k));
     }
+
+    fn is_dual_role_input(&self, code: &KeyCode) -> bool {
+        self.mappings
+            .iter()
+            .any(|m| matches!(m, Mapping::DualRole { input, .. } if input == code))
+    }
+
+    /// Ordering for replaying keys that were already held when the device was grabbed.
+    ///
+    /// The real press order is unknown, so keys that typically start a chord (modifiers and
+    /// dual-role inputs) go first, everything else follows in key code order. That way a held
+    /// chord such as `ALT+F` still matches its mapping, which needs the modifier to be down
+    /// before the other key is replayed.
+    fn replay_order(&self, a: &KeyCode, b: &KeyCode) -> Ordering {
+        let rank = |key: &KeyCode| {
+            if is_modifier(*key) || self.is_dual_role_input(key) { 0 } else { 1 }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.cmp(b))
+    }
 }
 
 pub struct InputMapper {
     input: Device,
-    output: UInputDevice,
+    remapper: Remapper,
+}
+
+/// Destination for the events synthesized by [`Remapper`].
+///
+/// Production code writes to the virtual uinput device; tests record the events instead so the
+/// remapping logic can be exercised without any input device.
+pub trait EventSink {
+    fn write_event(&mut self, event: &InputEvent) -> io::Result<()>;
+}
+
+impl EventSink for UInputDevice {
+    fn write_event(&mut self, event: &InputEvent) -> io::Result<()> {
+        UInputDevice::write_event(self, event)
+    }
+}
+
+#[cfg(test)]
+impl EventSink for Vec<InputEvent> {
+    fn write_event(&mut self, event: &InputEvent) -> io::Result<()> {
+        self.push(event.clone());
+        std::io::Result::Ok(())
+    }
+}
+
+/// Applies the mappings to key events and emits the resulting changes to `S`.
+pub struct Remapper<S: EventSink = UInputDevice> {
+    output: S,
     state: RemapEngine,
+    /// Set while replaying keys that were already held when the device was grabbed.
+    ///
+    /// The engine is updated as usual, but nothing reaches the sink: those presses happened
+    /// before evremap took over, so only the final reconciled state should be emitted (see
+    /// [`Remapper::adopt_held_keys`]).
+    replaying: bool,
 }
 
 fn enable_key_code(input: &mut Device, key: KeyCode) -> Result<()> {
@@ -246,6 +303,60 @@ fn enable_key_code(input: &mut Device, key: KeyCode) -> Result<()> {
         .enable(EventCode::EV_KEY(key))
         .context(format!("enable key {key:?}"))?;
     Ok(())
+}
+
+/// Size of the kernel's per-device key state bitmap: `KEY_MAX` bits.
+const KEY_STATE_BYTES: usize = (KeyCode::KEY_MAX as usize) / 8 + 1;
+
+/// `EVIOCGKEY(len)`, i.e. `_IOC(READ, 'E', 0x18, len)` in the generic Linux ioctl layout.
+const fn eviocgkey(len: usize) -> libc::Ioctl {
+    const IOC_READ: u32 = 2;
+    const EVIOCGTYPE: u32 = 0x45;
+    const EVIOCGKEY_NR: u32 = 0x18;
+    ((IOC_READ << 30) | ((len as u32) << 16) | (EVIOCGTYPE << 8) | EVIOCGKEY_NR) as libc::Ioctl
+}
+
+/// Reads the keys that are currently held down on `input`, straight from the kernel's own
+/// key state for the device.
+fn read_held_keys(input: &Device) -> Result<Vec<KeyCode>> {
+    let mut bits = [0u8; KEY_STATE_BYTES];
+    // SAFETY: EVIOCGKEY only ever writes up to KEY_STATE_BYTES into the buffer we pass in.
+    let rc =
+        unsafe { libc::ioctl(input.as_raw_fd(), eviocgkey(KEY_STATE_BYTES), bits.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error()).context("EVIOCGKEY failed");
+    }
+    Ok(held_keys_from_bits(&bits))
+}
+
+fn held_keys_from_bits(bits: &[u8]) -> Vec<KeyCode> {
+    (0..bits.len() * 8)
+        .filter(|&i| bits[i / 8] & (1 << (i % 8)) != 0)
+        .filter_map(|i| evdev_rs::enums::int_to_ev_key(i as u32))
+        .filter(|key| *key != KeyCode::KEY_RESERVED)
+        .collect()
+}
+
+/// Reads and discards every event already queued on `input`.
+///
+/// The file descriptor is blocking, so `next_event` must only be called after
+/// `has_event_pending` confirmed that there is something to read.
+fn drain_pending_events(input: &Device) -> Result<usize> {
+    let mut drained = 0;
+    while input.has_event_pending() {
+        let (_status, _event) = input.next_event(ReadFlag::NORMAL | ReadFlag::BLOCKING)?;
+        drained += 1;
+    }
+    Ok(drained)
+}
+
+fn now_timeval() -> TimeVal {
+    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    // SAFETY: `gettimeofday` only writes into the `timeval` we pass in.
+    unsafe {
+        libc::gettimeofday(&mut tv, std::ptr::null_mut());
+    }
+    TimeVal::from_raw(&tv)
 }
 
 impl InputMapper {
@@ -283,7 +394,23 @@ impl InputMapper {
             .grab(GrabMode::Grab)
             .context(format!("grabbing exclusive access on {}", path.display()))?;
 
-        Ok(Self { input, output, state: RemapEngine::new(mappings) })
+        // Everything queued so far was already delivered to the rest of the system by the real
+        // device; replaying it would duplicate input. Drop it, then look at what is physically
+        // held *right now* and take those keys over instead of asking the user to release them.
+        drain_pending_events(&input)
+            .context(format!("draining pending events from {}", path.display()))?;
+        let held = read_held_keys(&input).unwrap_or_else(|err| {
+            log::warn!(
+                "could not read the key state of {}: {err:#}. Keys held at startup will not be \
+                 adopted.",
+                path.display()
+            );
+            Vec::new()
+        });
+
+        let mut remapper = Remapper::new(output, mappings);
+        remapper.adopt_held_keys(&held)?;
+        Ok(Self { input, remapper })
     }
 
     pub fn run_mapper(&mut self) -> Result<()> {
@@ -296,15 +423,73 @@ impl InputMapper {
                 evdev_rs::ReadStatus::Success => {
                     if let EventCode::EV_KEY(ref key) = event.event_code {
                         log::trace!("IN {event:?}");
-                        self.update_with_event(&event, *key)?;
+                        self.remapper
+                            .update_with_event(&event, *key)?;
                     } else {
                         log::trace!("PASSTHRU {event:?}");
-                        self.output.write_event(&event)?;
+                        self.remapper
+                            .output
+                            .write_event(&event)?;
                     }
                 },
                 evdev_rs::ReadStatus::Sync => bail!("ReadStatus::Sync!"),
             }
         }
+    }
+}
+
+impl<S: EventSink> Remapper<S> {
+    fn new(output: S, mappings: Vec<Mapping>) -> Self {
+        Self { output, state: RemapEngine::new(mappings), replaying: false }
+    }
+
+    /// Takes over keys that were already held on the physical device when it was grabbed, so
+    /// that the remapper starts from the real key state instead of waiting for the user to
+    /// release everything first.
+    ///
+    /// The held keys are replayed through the regular press handling with output suppressed,
+    /// which leaves the engine exactly as if they had been pressed after startup: chords match,
+    /// dual-role keys count as held rather than tapped and the kernel's autorepeat for them is
+    /// processed like any other repeat. Afterwards the physical keys that a mapping swallowed
+    /// are released (their press happened before evremap took over, so the rest of the system
+    /// may still consider them down) and the resulting outputs are pressed once.
+    pub fn adopt_held_keys(&mut self, held: &[KeyCode]) -> Result<()> {
+        if held.is_empty() {
+            return Ok(());
+        }
+        let time = now_timeval();
+        let mut order = held.to_vec();
+        order.sort_by(|a, b| self.state.replay_order(a, b));
+
+        self.replaying = true;
+        let replayed = order.iter().try_for_each(|key| {
+            let event = make_event(*key, &time, KeyEventType::Press);
+            self.update_with_event(&event, *key)
+        });
+        self.replaying = false;
+        replayed?;
+
+        // The keys went down before evremap started, so releasing one within the tap window
+        // is still just the end of a hold, not a tap.
+        self.state.cancel_pending_tap();
+
+        let desired = self.state.compute_keys();
+        let consumed: Vec<KeyCode> = order
+            .iter()
+            .copied()
+            .filter(|key| !desired.contains(key))
+            .collect();
+        for key in &consumed {
+            let event = make_event(*key, &time, KeyEventType::Release);
+            self.write_event(&event)?;
+        }
+        if !consumed.is_empty() {
+            self.generate_sync_event(&time)?;
+        }
+
+        self.compute_and_apply_keys(&time)?;
+        log::info!("Adopted {} key(s) that were already held: {order:?}", order.len());
+        Ok(())
     }
 
     fn compute_and_apply_keys(&mut self, time: &TimeVal) -> Result<()> {
@@ -629,6 +814,9 @@ impl InputMapper {
     }
 
     fn write_event(&mut self, event: &InputEvent) -> Result<()> {
+        if self.replaying {
+            return Ok(());
+        }
         log::trace!("OUT: {event:?}");
         self.output.write_event(event)?;
         if let EventCode::EV_KEY(ref key) = event.event_code {
@@ -646,7 +834,10 @@ impl InputMapper {
         Ok(())
     }
 
-    fn generate_sync_event(&self, time: &TimeVal) -> Result<()> {
+    fn generate_sync_event(&mut self, time: &TimeVal) -> Result<()> {
+        if self.replaying {
+            return Ok(());
+        }
         self.output
             .write_event(&InputEvent::new(
                 time,
@@ -862,6 +1053,227 @@ mod tests {
 
         let keys = s.compute_keys();
         assert!(keys.is_empty(), "no-op remap should suppress KEY_A");
+    }
+
+    // --- keys that are already held when the device is grabbed ---
+
+    fn remap(inputs: &[KeyCode], outputs: &[KeyCode]) -> Mapping {
+        Mapping::Remap {
+            input: inputs.iter().cloned().collect(),
+            output: outputs.iter().cloned().collect(),
+            mode: None,
+        }
+    }
+
+    fn dual_role(input: KeyCode, hold: KeyCode, tap: KeyCode) -> Mapping {
+        Mapping::DualRole { input, hold: vec![hold], tap: vec![tap], mode: None }
+    }
+
+    fn recorder(mappings: Vec<Mapping>) -> Remapper<Vec<InputEvent>> {
+        Remapper::new(Vec::new(), mappings)
+    }
+
+    /// The `(key, value)` pairs the remapper emitted, ignoring `SYN_REPORT` frames.
+    fn key_events(sink: &[InputEvent]) -> Vec<(KeyCode, i32)> {
+        sink.iter()
+            .filter_map(|e| match e.event_code {
+                EventCode::EV_KEY(key) => Some((key, e.value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last `n` key events the remapper emitted.
+    fn tail(sink: &[InputEvent], n: usize) -> Vec<(KeyCode, i32)> {
+        let all = key_events(sink);
+        let start = all.len().saturating_sub(n);
+        all[start..].to_vec()
+    }
+
+    fn key_event(key: KeyCode, value: i32, usec: i64) -> InputEvent {
+        InputEvent::new(&TimeVal::new(0, usec as _), &EventCode::EV_KEY(key), value)
+    }
+
+    #[test]
+    fn held_keys_are_decoded_from_the_kernel_bitmap() {
+        // Value taken from `<linux/input.h>`: EVIOCGKEY(96) == 0x80604518.
+        assert_eq!(eviocgkey(KEY_STATE_BYTES), 0x8060_4518);
+        assert_eq!(KEY_STATE_BYTES, 96);
+
+        // One byte per 8 key codes, little endian bit order: bit 30 = KEY_A, bit 58 = KEY_CAPSLOCK.
+        let mut bits = [0u8; KEY_STATE_BYTES];
+        bits[30 / 8] |= 1 << (30 % 8);
+        bits[58 / 8] |= 1 << (58 % 8);
+
+        let held = held_keys_from_bits(&bits);
+        assert_eq!(held, vec![KEY_A, KEY_CAPSLOCK]);
+
+        // Nothing held (the common case), including a bogus KEY_RESERVED bit.
+        bits = [0u8; KEY_STATE_BYTES];
+        bits[0] |= 1;
+        assert!(held_keys_from_bits(&bits).is_empty());
+    }
+
+    #[test]
+    fn adopting_nothing_emits_nothing() {
+        let mut r = recorder(vec![remap(&[KEY_A], &[KEY_X])]);
+        r.adopt_held_keys(&[])
+            .expect("adopt ok");
+        assert!(r.output.is_empty());
+        assert!(r.state.input_state.is_empty());
+    }
+
+    #[test]
+    fn adopted_passthrough_key_is_tracked_and_released() {
+        let mut r = recorder(vec![]);
+        r.adopt_held_keys(&[KEY_LEFTSHIFT])
+            .expect("adopt ok");
+        assert_eq!(key_events(&r.output), vec![(KEY_LEFTSHIFT, 1)]);
+        assert!(
+            r.state
+                .input_state
+                .contains_key(&KEY_LEFTSHIFT)
+        );
+
+        r.update_with_event(&key_event(KEY_LEFTSHIFT, 0, 1_000_000), KEY_LEFTSHIFT)
+            .expect("release ok");
+        assert_eq!(
+            key_events(&r.output),
+            vec![(KEY_LEFTSHIFT, 1), (KEY_LEFTSHIFT, 0)],
+            "the release must undo the press we emitted"
+        );
+        assert!(r.state.input_state.is_empty());
+        assert!(r.state.output_keys.is_empty());
+    }
+
+    #[test]
+    fn adopted_dual_role_key_is_a_hold_not_a_tap() {
+        let mut r = recorder(vec![dual_role(
+            KEY_CAPSLOCK,
+            KEY_LEFTCTRL,
+            KEY_ESC,
+        )]);
+        r.adopt_held_keys(&[KEY_CAPSLOCK])
+            .expect("adopt ok");
+
+        // Caps was pressed before evremap started, so it must not be seen as down by the rest of
+        // the system anymore; what the user is effectively holding is its hold output.
+        assert_eq!(key_events(&r.output), vec![(KEY_CAPSLOCK, 0), (KEY_LEFTCTRL, 1)]);
+
+        // Release within the tap window: still a hold, so no ESC.
+        let release = InputEvent::new(&now_timeval(), &EventCode::EV_KEY(KEY_CAPSLOCK), 0);
+        r.update_with_event(&release, KEY_CAPSLOCK)
+            .expect("release ok");
+        assert_eq!(key_events(&r.output), vec![
+            (KEY_CAPSLOCK, 0),
+            (KEY_LEFTCTRL, 1),
+            (KEY_LEFTCTRL, 0)
+        ]);
+        assert!(r.state.output_keys.is_empty(), "nothing may stay pressed");
+    }
+
+    #[test]
+    fn adopted_chord_applies_its_mapping() {
+        let mut r = recorder(vec![remap(&[KEY_LEFTALT, KEY_F], &[KEY_MINUS])]);
+        // Reported in the "wrong" order: the kernel only gives us a bitmap, not the press order.
+        r.adopt_held_keys(&[KEY_F, KEY_LEFTALT])
+            .expect("adopt ok");
+        assert_eq!(key_events(&r.output), vec![(KEY_LEFTALT, 0), (KEY_F, 0), (KEY_MINUS, 1)]);
+
+        r.update_with_event(&key_event(KEY_F, 0, 1_000_000), KEY_F)
+            .expect("release ok");
+        // ALT is still physically held, so it comes back up as itself.
+        assert_eq!(tail(&r.output, 2), &[(KEY_MINUS, 0), (KEY_LEFTALT, 1)]);
+
+        r.update_with_event(&key_event(KEY_LEFTALT, 0, 2_000_000), KEY_LEFTALT)
+            .expect("release ok");
+        assert_eq!(tail(&r.output, 1), &[(KEY_LEFTALT, 0)]);
+        assert!(r.state.output_keys.is_empty());
+    }
+
+    #[test]
+    fn adopted_modifier_counts_for_chords_pressed_later() {
+        // ALT was already down when evremap started; the chord key is pressed afterwards.
+        let mut r = recorder(vec![remap(&[KEY_LEFTALT, KEY_UP], &[KEY_PAGEUP])]);
+        r.adopt_held_keys(&[KEY_LEFTALT])
+            .expect("adopt ok");
+        assert_eq!(key_events(&r.output), vec![(KEY_LEFTALT, 1)]);
+
+        r.update_with_event(&key_event(KEY_UP, 1, 1_000_000), KEY_UP)
+            .expect("press ok");
+        assert_eq!(
+            tail(&r.output, 2),
+            &[(KEY_LEFTALT, 0), (KEY_PAGEUP, 1)],
+            "ALT+UP must be remapped even though ALT went down before startup"
+        );
+
+        r.update_with_event(&key_event(KEY_UP, 0, 1_100_000), KEY_UP)
+            .expect("release ok");
+        r.update_with_event(&key_event(KEY_LEFTALT, 0, 1_200_000), KEY_LEFTALT)
+            .expect("release ok");
+        assert!(r.state.output_keys.is_empty(), "nothing may stay pressed");
+        assert_eq!(tail(&r.output, 1), &[(KEY_LEFTALT, 0)]);
+    }
+
+    #[test]
+    fn adopted_remapped_key_survives_kernel_autorepeat() {
+        // Regression test for the stuck keys that used to be avoided with a startup delay:
+        // the kernel keeps repeating a held key, and a repeat for a key the engine does not
+        // know about made it emit repeats (and later releases) of the wrong keys.
+        let mut r = recorder(vec![remap(&[KEY_A], &[KEY_X])]);
+        r.adopt_held_keys(&[KEY_A])
+            .expect("adopt ok");
+        assert_eq!(key_events(&r.output), vec![(KEY_A, 0), (KEY_X, 1)]);
+
+        for i in 1..3 {
+            r.update_with_event(&key_event(KEY_A, 2, i * 33_000), KEY_A)
+                .expect("repeat ok");
+        }
+        assert_eq!(tail(&r.output, 2), &[(KEY_X, 2), (KEY_X, 2)]);
+
+        r.update_with_event(&key_event(KEY_A, 0, 100_000), KEY_A)
+            .expect("release ok");
+        assert_eq!(tail(&r.output, 1), &[(KEY_X, 0)]);
+        assert!(r.state.output_keys.is_empty(), "X must not stay pressed");
+
+        // And the next real press of A works normally instead of being swallowed.
+        r.update_with_event(&key_event(KEY_A, 1, 200_000), KEY_A)
+            .expect("press ok");
+        assert_eq!(tail(&r.output, 2), &[(KEY_X, 0), (KEY_X, 1)]);
+    }
+
+    #[test]
+    fn adopted_mode_switch_chord_switches_mode() {
+        let mut r = recorder(vec![Mapping::ModeSwitch {
+            input: [KEY_LEFTCTRL, KEY_BACKSLASH]
+                .iter()
+                .cloned()
+                .collect(),
+            mode: "nav".to_string(),
+            scope: None,
+        }]);
+        r.adopt_held_keys(&[KEY_BACKSLASH, KEY_LEFTCTRL])
+            .expect("adopt ok");
+        assert_eq!(r.state.active_mode.as_deref(), Some("nav"));
+        assert!(r.state.output_keys.is_empty(), "switch inputs produce no output");
+
+        r.update_with_event(&key_event(KEY_BACKSLASH, 0, 1_000_000), KEY_BACKSLASH)
+            .expect("release ok");
+        r.update_with_event(&key_event(KEY_LEFTCTRL, 0, 1_100_000), KEY_LEFTCTRL)
+            .expect("release ok");
+        assert!(r.state.output_keys.is_empty());
+        assert!(r.state.input_state.is_empty());
+    }
+
+    #[test]
+    fn replay_order_puts_chord_starters_first() {
+        let s = RemapEngine::new(vec![
+            dual_role(KEY_CAPSLOCK, KEY_LEFTCTRL, KEY_ESC),
+            remap(&[KEY_LEFTALT, KEY_J], &[KEY_DOWN]),
+        ]);
+        let mut held = vec![KEY_J, KEY_CAPSLOCK, KEY_LEFTALT];
+        held.sort_by(|a, b| s.replay_order(a, b));
+        assert_eq!(held, vec![KEY_LEFTALT, KEY_CAPSLOCK, KEY_J]);
     }
 
     // #[test]

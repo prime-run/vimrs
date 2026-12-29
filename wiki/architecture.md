@@ -16,7 +16,9 @@ key algorithms, mirroring the current code in `src/`.
    annotated with per-mode membership and `ModeSwitch` scopes.
 3. `get_device()` resolves a device path by `name` and optional `phys` (with optional polling).
 4. `InputMapper::create_mapper(path, mappings)` creates a uinput device mirroring required
-   output capabilities, then exclusively grabs the physical device.
+   output capabilities, exclusively grabs the physical device, drops the events that were queued
+   before the grab and adopts the keys that are physically held at that moment (see
+   `event_pipeline.md` → "Startup").
 5. `InputMapper::run_mapper()` reads events, transforms keys via the `RemapEngine`, and writes
    synthetic events to the uinput device with `SYN_REPORT` batching.
 
@@ -51,7 +53,8 @@ pub enum Mapping {
 
 ## Engine & state (`src/remapper.rs`)
 
-`InputMapper` embeds a `RemapEngine` that holds all mutable state:
+`InputMapper` embeds a `Remapper` (the mapping logic plus an `EventSink` for its output, the
+uinput device in production) which owns a `RemapEngine` that holds all mutable state:
 
 - `input_state: HashMap<KeyCode, TimeVal>` — keys currently down with press timestamps.
 - `output_keys: HashSet<KeyCode>` — keys currently held down on the uinput device.
@@ -71,9 +74,9 @@ impl InputMapper {
             match status {
                 ReadStatus::Success => {
                     if let EventCode::EV_KEY(key) = event.event_code {
-                        self.update_with_event(&event, key)?;
+                        self.remapper.update_with_event(&event, key)?;
                     } else {
-                        self.output.write_event(&event)?; // pass-through non-key
+                        self.remapper.output.write_event(&event)?; // pass-through non-key
                     }
                 }
                 ReadStatus::Sync => bail!("ReadStatus::Sync!"),

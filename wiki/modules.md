@@ -10,12 +10,12 @@ key types, and important functions per module. See `architecture.md` for data fl
   - `ListDevices`
   - `ListKeys`
   - `DebugEvents { --device-name <str>, --phys <str?> }`
-  - `Remap { <CONFIG-FILE>, --delay <f64>, --device-name <str?>, --phys <str?>, --wait-for-device }`
+  - `Remap { <CONFIG-FILE>, --delay <f64> (default 0), --device-name <str?>, --phys <str?>, --wait-for-device }`
 - __Logger__: `setup_logger()` uses `env_logger` with defaults; env overrides via `EVREMAP_LOG` and `EVREMAP_LOG_STYLE`.
 - __Key listing__: `list_keys()` builds all `EV_KEY` codes and sorts (actual printing is not performed).
 - __Device resolution__: `get_device(name, phys, wait_for_device)` optionally polls (1s backoff up to 10s) until attached.
 - __Debug events__: `debug_events(DeviceInfo)` prints key events (code, value) from the physical device.
-- __Remap run__: loads `MappingConfig`, applies CLI overrides for `device_name`/`phys`, delays briefly, resolves device, then starts `InputMapper`.
+- __Remap run__: loads `MappingConfig`, applies CLI overrides for `device_name`/`phys`, optionally sleeps for `--delay` (only when it is greater than the default of 0), resolves device, then starts `InputMapper`.
 
 ## `src/mapping.rs`
 
@@ -37,12 +37,25 @@ key types, and important functions per module. See `architecture.md` for data fl
 ## `src/remapper.rs`
 
 - __`InputMapper`__
-  - Fields: `input: Device`, `output: UInputDevice`, `state: RemapEngine`.
+  - Fields: `input: Device`, `remapper: Remapper<UInputDevice>`.
   - `create_mapper(path, mappings)`:
     - Opens the physical device, sets a descriptive uinput name, enables all required output key codes
       from `DualRole.tap`, `DualRole.hold`, and `Remap.output`, creates `UInputDevice`, and grabs the real device.
+    - Drains the events that were queued before the grab (the system already received them from the
+      real device), reads the kernel's current key state (`EVIOCGKEY`) and hands the keys that are
+      still held to `Remapper::adopt_held_keys`, so evremap starts from the real key state without
+      asking the user to release anything.
   - `run_mapper()`:
-    - Blocking loop: reads events (`ReadFlag::NORMAL|BLOCKING`), passes through non-`EV_KEY`, and calls `update_with_event()` for keys.
+    - Blocking loop: reads events (`ReadFlag::NORMAL|BLOCKING`), passes through non-`EV_KEY`, and calls
+      `Remapper::update_with_event()` for keys.
+
+- __`Remapper<S: EventSink>`__ (mapping logic + output)
+  - Fields: `output: S` (the virtual device in production, a `Vec<InputEvent>` in tests), `state: RemapEngine`,
+    `replaying: bool` (suppresses output while held keys are replayed at startup).
+  - `adopt_held_keys(&[KeyCode])`: replays the given keys as presses with output suppressed, cancels any
+    pending tap, releases the physical keys a mapping consumed, then presses the resulting outputs once.
+  - `update_with_event()`, `compute_and_apply_keys()`, `emit_keys()`, `write_event*()`, `generate_sync_event()`:
+    see `event_pipeline.md`.
 
 - __`RemapEngine`__ (mutable state)
   - `input_state: HashMap<KeyCode, TimeVal>` — keys currently down with press times.
@@ -57,6 +70,8 @@ key types, and important functions per module. See `architecture.md` for data fl
   - `KeyEventType` enum with `from_value()` and `value()`.
   - `timeval_diff(newer, older) -> Duration` (200ms threshold used for tap detection).
   - `is_modifier(KeyCode) -> bool` (FN, ALT, META, CTRL, SHIFT variants).
+  - `read_held_keys(&Device) -> Result<Vec<KeyCode>>` (`EVIOCGKEY`) and `held_keys_from_bits(&[u8])`;
+    `drain_pending_events(&Device)`; `now_timeval()`.
   - `make_event()`, `write_event()`, `write_event_and_sync()`, `generate_sync_event()`.
 
 - __Core methods__
