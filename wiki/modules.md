@@ -39,23 +39,28 @@ key types, and important functions per module. See `architecture.md` for data fl
 - __`InputMapper`__
   - Fields: `input: Device`, `remapper: Remapper<UInputDevice>`.
   - `create_mapper(path, mappings)`:
-    - Opens the physical device, sets a descriptive uinput name, enables all required output key codes
-      from `DualRole.tap`, `DualRole.hold`, and `Remap.output`, creates `UInputDevice`, and grabs the real device.
-    - Drains the events that were queued before the grab (the system already received them from the
-      real device), reads the kernel's current key state (`EVIOCGKEY`) and hands the keys that are
-      still held to `Remapper::adopt_held_keys`, so evremap starts from the real key state without
-      asking the user to release anything.
+    - Opens the physical device, sets a descriptive uinput name and enables all required output key
+      codes from `DualRole.tap`, `DualRole.hold`, and `Remap.output`.
+    - Calls `grab_when_keys_released(&mut input)`: waits without grabbing while keys are physically
+      down (letting them pass through and release normally to the compositor), drains pre-grab events,
+      grabs the device, and re-checks the key state to catch a key pressed during the grab. On a
+      race, it ungrabs and waits again. This avoids leaving held keys stuck in the compositor.
+    - Creates `UInputDevice` and the `Remapper`.
   - `run_mapper()`:
     - Blocking loop: reads events (`ReadFlag::NORMAL|BLOCKING`), passes through non-`EV_KEY`, and calls
       `Remapper::update_with_event()` for keys.
 
 - __`Remapper<S: EventSink>`__ (mapping logic + output)
-  - Fields: `output: S` (the virtual device in production, a `Vec<InputEvent>` in tests), `state: RemapEngine`,
-    `replaying: bool` (suppresses output while held keys are replayed at startup).
-  - `adopt_held_keys(&[KeyCode])`: replays the given keys as presses with output suppressed, cancels any
-    pending tap, releases the physical keys a mapping consumed, then presses the resulting outputs once.
+  - Fields: `output: S` (the virtual device in production, a `Vec<InputEvent>` in tests),
+    `state: RemapEngine`.
   - `update_with_event()`, `compute_and_apply_keys()`, `emit_keys()`, `write_event*()`, `generate_sync_event()`:
     see `event_pipeline.md`.
+
+- __Startup wait helpers__
+  - `StartupInput` trait abstracts the device operations used by `grab_when_keys_released()` so the
+    startup ordering and grab race can be unit tested with a fake device/compositor (`FakeStartupInput`).
+  - `grab_when_keys_released(input)` — blocks until `held_keys()` is empty, drains queued events,
+    grabs, verifies no key went down during the grab (otherwise ungrabs and retries), drains again.
 
 - __`RemapEngine`__ (mutable state)
   - `input_state: HashMap<KeyCode, TimeVal>` — keys currently down with press times.
@@ -71,7 +76,8 @@ key types, and important functions per module. See `architecture.md` for data fl
   - `timeval_diff(newer, older) -> Duration` (200ms threshold used for tap detection).
   - `is_modifier(KeyCode) -> bool` (FN, ALT, META, CTRL, SHIFT variants).
   - `read_held_keys(&Device) -> Result<Vec<KeyCode>>` (`EVIOCGKEY`) and `held_keys_from_bits(&[u8])`;
-    `drain_pending_events(&Device)`; `now_timeval()`.
+    `drain_pending_events(&Device)`; `grab_when_keys_released(&mut impl StartupInput)`,
+    `StartupInput`.
   - `make_event()`, `write_event()`, `write_event_and_sync()`, `generate_sync_event()`.
 
 - __Core methods__

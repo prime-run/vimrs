@@ -56,9 +56,10 @@ enum Command {
             short,
             long,
             default_value_t = 0.0,
-            help = "Seconds to wait before grabbing the device. No longer needed: keys that are \
-                    held when evremap starts are adopted automatically, so the default is 0. Only \
-                    useful if you prefer the old behaviour of releasing keys first."
+            help = "Seconds to wait before grabbing the device. No longer needed: evremap starts \
+                    immediately and waits in the background only for keys that are already held \
+                    to be released, so the default is 0. Only useful if you prefer the old \
+                    behaviour of sleeping before looking for the device."
         )]
         delay: f64,
 
@@ -174,9 +175,9 @@ fn do_remap(
             )
         })?;
 
-    // Keys held at startup are adopted once the device is grabbed (see
-    // `Remapper::adopt_held_keys`), so there is nothing to wait for by default. A delay can
-    // still be requested explicitly for the old "release your keys first" behaviour.
+    // There is no need for a fixed startup delay: before grabbing the device, the mapper
+    // waits only while keys are physically held and lets their releases pass through (see
+    // `grab_when_keys_released`). A delay can still be requested explicitly.
     if delay > 0.0 {
         log::warn!("Short delay: release any keys now!");
         std::thread::sleep(Duration::from_secs_f64(delay));
@@ -262,6 +263,6 @@ mod tests {
             panic!("expected 'remap' subcommand");
         };
 
-        assert_eq!(delay, 0.0, "holding keys at startup is handled, no need to wait");
+        assert_eq!(delay, 0.0, "held keys are waited for before grabbing, no fixed sleep needed");
     }
 }

@@ -17,32 +17,32 @@ lookup rules, suppression, timing, and emission ordering.
   - `active_remaps: Vec<ActiveRemap>` — engaged remaps or switches.
   - `active_mode: Option<String>` — current mode; defaults to `Some("default")`.
 
-## Startup: adopting keys that are already held
+## Startup: keys that are already held
 
-`create_mapper()` grabs the device without any start-up delay, so keys may physically be down at
-that moment. Without taking them into account the engine would never see their press, yet the
-kernel keeps delivering autorepeat (`value = 2`) for them: a repeat for an unknown key used to make
-the engine emit repeats of the *mapped* key and later pass the raw release through, leaving the
-mapped key stuck in the system. This is why older versions asked the user to release all keys and
-slept for two seconds.
+`create_mapper()` starts without any fixed delay, but it must not grab the device while keys are
+physically down. The compositor saw those presses before evremap started, so grabbing would swallow
+their releases and leave the physical keyboard's key state stuck there forever. A synthetic release
+from evremap's virtual keyboard cannot fix that: compositors such as Hyprland merge key state
+across keyboards and keep a key held while the physical keyboard still reports it down.
 
-Instead, right after the grab:
+`grab_when_keys_released()` therefore runs before the grab:
 
-1. `drain_pending_events()` discards everything queued on the fd: those events were already
-   delivered to the rest of the system by the real device, so replaying them would duplicate input.
-2. `read_held_keys()` asks the kernel for the current key bitmap (`EVIOCGKEY`) of the device.
-3. `Remapper::adopt_held_keys(held)` replays those keys as presses through the regular press
-   handling with output suppressed (`replaying`), ordered so that chord starters (modifiers and
-   dual-role inputs) go first. This leaves the engine exactly as if the keys had been pressed after
-   startup: chords match, dual-role keys are holds (the pending tap is cancelled) and their
-   autorepeat is processed normally.
-4. Physical keys that a mapping consumed are released on the virtual device, because their press
-   happened before evremap took over and the system may still consider them down. Then a single
-   `compute_and_apply_keys()` presses the resulting outputs.
+1. `read_held_keys()` asks the kernel for the current key bitmap (`EVIOCGKEY`) of the device.
+2. While the bitmap is non-empty, the device is left ungrabbed: the held keys and any events they
+   produce keep passing through to the compositor normally. `wait_for_activity()` blocks until the
+   next event, then the bitmap is checked again. If the set of held keys changes, an info message
+   says which keys evremap is waiting for.
+3. Once the bitmap is empty, `drain_pending_events()` discards events queued on the fd while the
+   device was ungrabbed: the rest of the system already received them, so replaying them would
+   duplicate input.
+4. The device is grabbed and `EVIOCGKEY` is checked once more. If a key went down in the race
+   window, the grab is released immediately so that key's release can still reach the compositor,
+   and the wait loop resumes. Otherwise, events queued between the idle check and the grab are
+   drained and the mapper enters its read loop.
 
-A held `ALT` therefore still remaps a `ALT+UP` pressed afterwards, and holding `CAPSLOCK` across a
-restart of evremap simply keeps `CTRL` held until it is released. If nothing is held (the common
-case) the whole step is a no-op.
+Holding `SHIFT` while starting evremap therefore keeps `SHIFT` working and sends its release to the
+compositor before evremap takes over; remapping starts as soon as it is released. If nothing is held
+(the common case), the check succeeds immediately and the device is grabbed right away.
 
 ## Loop and dispatch
 

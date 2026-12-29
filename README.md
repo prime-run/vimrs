@@ -116,10 +116,12 @@ To run the remapper, invoke it *as root* (so that it can grab exclusive access t
 $ sudo target/release/evremap remap my-config-file.toml
 ```
 
-`evremap` starts immediately, even while you are holding keys down: anything that is
-already pressed when the device is grabbed is taken over and replayed through your
-mappings, so a held modifier still counts for chords and no key is left stuck in the
-system. If you would rather wait and release the keys yourself, pass `--delay <seconds>`.
+`evremap` starts immediately with no start-up delay. If you happen to be holding keys when
+it starts, they keep working normally and evremap waits for you to release them before
+taking the device over: grabbing while a key is held would leave that key stuck in the
+compositor, since it saw the press but would never see the release from the physical
+device. Pass `--delay <seconds>` if you explicitly want a fixed sleep before the device is
+looked up.
 
 Or, grant an unprivileged user access to `evdev` and `uinput`.
 On Ubuntu, this can be configured by running the following commands and rebooting:

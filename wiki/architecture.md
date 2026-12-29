@@ -15,9 +15,9 @@ key algorithms, mirroring the current code in `src/`.
 2. `MappingConfig::from_file(path)` loads TOML and produces a flat, ordered `Vec<Mapping>`
    annotated with per-mode membership and `ModeSwitch` scopes.
 3. `get_device()` resolves a device path by `name` and optional `phys` (with optional polling).
-4. `InputMapper::create_mapper(path, mappings)` creates a uinput device mirroring required
-   output capabilities, exclusively grabs the physical device, drops the events that were queued
-   before the grab and adopts the keys that are physically held at that moment (see
+4. `InputMapper::create_mapper(path, mappings)` waits (without grabbing) until no key is
+   physically held, then exclusively grabs the physical device, drops events that were queued
+   before the grab and creates a uinput device mirroring required output capabilities (see
    `event_pipeline.md` → "Startup").
 5. `InputMapper::run_mapper()` reads events, transforms keys via the `RemapEngine`, and writes
    synthetic events to the uinput device with `SYN_REPORT` batching.
