@@ -43,6 +43,44 @@ hold = ["KEY_LEFTCTRL"]
 tap = ["KEY_ESC"]
 ```
 
+### Multiple devices
+
+To apply the same mappings to more than one device (for example, the built-in
+laptop keyboard *and* an external USB keyboard), list them in a `[[devices]]`
+array instead of using the top-level `device_name`:
+
+```toml
+# Every entry needs a `device_name`; `phys` is optional and disambiguates
+# between devices that share the same name.
+[[devices]]
+device_name = "AT Translated Set 2 keyboard"
+
+[[devices]]
+device_name = "RAPOO Rapoo 2.4G Wireless Device"
+phys = "usb-0000:00:14.0-1/input0"
+
+[[dual_role]]
+input = "KEY_CAPSLOCK"
+hold = ["KEY_LEFTCTRL"]
+tap = ["KEY_ESC"]
+```
+
+Things to keep in mind:
+
+* The top-level `device_name`/`phys` and the `[[devices]]` array cannot be
+  combined in the same file.
+* Each device is grabbed and remapped independently, so a chord has to be
+  typed on a single device: `ALT` on the laptop keyboard plus `J` on the USB
+  keyboard is *not* recognized as `ALT+J`.
+* `--wait-for-device` applies to every listed device, so evremap can be started
+  before all of them are attached.
+* If one of the devices disappears (it is unplugged, or its read fails), the
+  others keep being remapped. evremap exits once the last mapper has stopped.
+
+When `remap` is given `--device-name` or `--phys`, it remaps only that single
+device and ignores the devices listed in the config file. `--phys` on its own
+requires a config file that declares exactly one device.
+
 You can also express simple remapping entries:
 
 ```toml

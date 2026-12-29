@@ -140,6 +140,108 @@ fn debug_events(device: DeviceInfo) -> Result<()> {
     }
 }
 
+/// Works out which devices to remap. The `--device-name`/`--phys` options select
+/// exactly one device and take precedence over the devices in the config file.
+fn resolve_devices(
+    mapping_config: &MappingConfig,
+    device_name: Option<String>,
+    phys: Option<String>,
+) -> Result<Vec<DeviceSpec>> {
+    if device_name.is_some() || phys.is_some() {
+        let device_name = match device_name {
+            Some(device_name) => device_name,
+            None => match mapping_config.devices.as_slice() {
+                // A lone `--phys` overrides the `phys` of a single-device config.
+                [only] => only.device_name.clone(),
+                [] => anyhow::bail!(
+                    "device_name is missing; specify it either in the config file or via the \
+                     --device-name command line option"
+                ),
+                _ => anyhow::bail!(
+                    "--phys requires --device-name when the config file declares multiple devices"
+                ),
+            },
+        };
+        return Ok(vec![DeviceSpec { device_name, phys }]);
+    }
+
+    if mapping_config.devices.is_empty() {
+        anyhow::bail!(
+            "device_name is missing; specify it either in the config file or via the \
+             --device-name command line option"
+        );
+    }
+
+    Ok(mapping_config.devices.clone())
+}
+
+/// Looks up every configured device before any of them is grabbed. That way, while
+/// `--wait-for-device` polls for a missing device, the devices that are already
+/// attached keep working normally instead of being grabbed but not read.
+fn resolve_device_infos(devices: &[DeviceSpec], wait_for_device: bool) -> Result<Vec<DeviceInfo>> {
+    let mut device_infos: Vec<DeviceInfo> = Vec::new();
+    for spec in devices {
+        let device_info = get_device(&spec.device_name, spec.phys.as_deref(), wait_for_device)?;
+        if device_infos
+            .iter()
+            .any(|other| other.path == device_info.path)
+        {
+            log::warn!(
+                "`{}` (phys: {}) is already covered by an earlier device entry; it will be \
+                 remapped only once",
+                spec.device_name,
+                spec.phys
+                    .as_deref()
+                    .unwrap_or("<unspecified>")
+            );
+            continue;
+        }
+        device_infos.push(device_info);
+    }
+    Ok(device_infos)
+}
+
+/// Runs one mapper per device, each on its own thread since every mapper blocks on
+/// the device it reads from. A mapper that stops with an error (for example, after
+/// its device is unplugged) leaves the others running; this returns once all of
+/// them have stopped, with the first error that occurred.
+fn run_mappers(mappers: Vec<(DeviceInfo, InputMapper)>) -> Result<()> {
+    let mut handles = vec![];
+    for (device_info, mut mapper) in mappers {
+        let path = device_info.path.clone();
+        log::info!("Remapping `{}` ({})", device_info.name, path.display());
+
+        handles.push(
+            std::thread::Builder::new()
+                .name("evremap-mapper".to_string())
+                .spawn(move || {
+                    let result = mapper.run_mapper();
+                    if let Err(err) = &result {
+                        log::error!("Remapper for {} stopped: {err:#}", path.display());
+                    }
+                    result
+                })?,
+        );
+    }
+
+    let mut first_error: Option<anyhow::Error> = None;
+    for handle in handles {
+        let result = handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("a remapper thread panicked")));
+        if let Err(err) = result
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn do_remap(
     config_file: PathBuf,
     delay: f64,
@@ -147,33 +249,26 @@ fn do_remap(
     phys: Option<String>,
     wait_for_device: bool,
 ) -> Result<()> {
-    let mut mapping_config = MappingConfig::from_file(&config_file)
+    let mapping_config = MappingConfig::from_file(&config_file)
         .context(format!("loading MappingConfig from {}", config_file.display()))?;
-
-    if let Some(device) = device_name {
-        mapping_config.device_name = Some(device);
-    }
-    if let Some(phys) = phys {
-        mapping_config.phys = Some(phys);
-    }
-
-    let device_name = mapping_config
-        .device_name
-        .as_deref()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "device_name is missing; specify it either in the config file or via the \
-                 --device-name command line option"
-            )
-        })?;
+    let devices = resolve_devices(&mapping_config, device_name, phys)?;
 
     log::warn!("Short delay: release any keys now!");
     std::thread::sleep(Duration::from_secs_f64(delay));
 
-    let device_info = get_device(device_name, mapping_config.phys.as_deref(), wait_for_device)?;
+    let device_infos = resolve_device_infos(&devices, wait_for_device)?;
 
-    let mut mapper = InputMapper::create_mapper(device_info.path, mapping_config.mappings)?;
-    mapper.run_mapper()
+    // Every mapper owns its own state, so each one needs its own copy of the mappings.
+    let mappers = device_infos
+        .into_iter()
+        .map(|device_info| {
+            let mapper =
+                InputMapper::create_mapper(&device_info.path, mapping_config.mappings.clone())?;
+            Ok((device_info, mapper))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    run_mappers(mappers)
 }
 
 fn main() -> Result<()> {
@@ -240,5 +335,98 @@ mod tests {
         assert_eq!(device_name.as_deref(), Some("dev"));
         assert_eq!(phys.as_deref(), Some("p"));
         assert!(wait_for_device);
+    }
+
+    fn spec(device_name: &str, phys: Option<&str>) -> DeviceSpec {
+        DeviceSpec { device_name: device_name.to_string(), phys: phys.map(str::to_string) }
+    }
+
+    fn two_device_config() -> MappingConfig {
+        MappingConfig::from_toml(
+            r#"
+[[devices]]
+device_name = "RAPOO Rapoo 2.4G Wireless Device"
+phys = "usb-0000:00:14.0-1/input0"
+
+[[devices]]
+device_name = "AT Translated Set 2 keyboard"
+"#,
+        )
+        .expect("parse ok")
+    }
+
+    #[test]
+    fn devices_default_to_the_config() {
+        let devices = resolve_devices(&two_device_config(), None, None).expect("resolve ok");
+        assert_eq!(devices, vec![
+            spec("RAPOO Rapoo 2.4G Wireless Device", Some("usb-0000:00:14.0-1/input0")),
+            spec("AT Translated Set 2 keyboard", None),
+        ]);
+    }
+
+    #[test]
+    fn cli_device_name_selects_a_single_device() {
+        let devices = resolve_devices(&two_device_config(), Some("Usb KeyBoard".into()), None)
+            .expect("resolve ok");
+        assert_eq!(devices, vec![spec("Usb KeyBoard", None)]);
+    }
+
+    #[test]
+    fn cli_device_name_and_phys_select_a_single_device() {
+        let devices = resolve_devices(
+            &two_device_config(),
+            Some("Usb KeyBoard".into()),
+            Some("usb-1/input0".into()),
+        )
+        .expect("resolve ok");
+        assert_eq!(devices, vec![spec("Usb KeyBoard", Some("usb-1/input0"))]);
+    }
+
+    #[test]
+    fn cli_phys_alone_keeps_the_name_of_a_single_device_config() {
+        let config =
+            MappingConfig::from_toml("device_name = \"Usb KeyBoard\"\nphys = \"usb-1/input0\"\n")
+                .expect("parse ok");
+        let devices =
+            resolve_devices(&config, None, Some("usb-2/input0".into())).expect("resolve ok");
+        assert_eq!(devices, vec![spec("Usb KeyBoard", Some("usb-2/input0"))]);
+    }
+
+    #[test]
+    fn cli_phys_alone_is_rejected_for_multiple_devices() {
+        let err = resolve_devices(&two_device_config(), None, Some("usb-2/input0".into()))
+            .expect_err("ambiguous");
+        assert!(
+            err.to_string()
+                .contains("--device-name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cli_device_name_works_without_any_configured_device() {
+        let config = MappingConfig::from_toml("").expect("parse ok");
+        let devices =
+            resolve_devices(&config, Some("Usb KeyBoard".into()), None).expect("resolve ok");
+        assert_eq!(devices, vec![spec("Usb KeyBoard", None)]);
+    }
+
+    #[test]
+    fn missing_device_name_is_reported() {
+        let config = MappingConfig::from_toml("").expect("parse ok");
+        let err = resolve_devices(&config, None, None).expect_err("no device");
+        assert!(
+            err.to_string()
+                .contains("device_name is missing"),
+            "{err}"
+        );
+
+        let err = resolve_devices(&config, None, Some("usb-1/input0".into()))
+            .expect_err("no device name");
+        assert!(
+            err.to_string()
+                .contains("device_name is missing"),
+            "{err}"
+        );
     }
 }

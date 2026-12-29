@@ -12,13 +12,17 @@ key algorithms, mirroring the current code in `src/`.
 ## High-level flow
 
 1. CLI (`Opt` in `src/main.rs`) selects subcommand.
-2. `MappingConfig::from_file(path)` loads TOML and produces a flat, ordered `Vec<Mapping>`
-   annotated with per-mode membership and `ModeSwitch` scopes.
-3. `get_device()` resolves a device path by `name` and optional `phys` (with optional polling).
-4. `InputMapper::create_mapper(path, mappings)` creates a uinput device mirroring required
-   output capabilities, then exclusively grabs the physical device.
-5. `InputMapper::run_mapper()` reads events, transforms keys via the `RemapEngine`, and writes
-   synthetic events to the uinput device with `SYN_REPORT` batching.
+2. `MappingConfig::from_file(path)` loads TOML and produces the devices to remap (`Vec<DeviceSpec>`,
+   from the `[[devices]]` array or the legacy top-level `device_name`/`phys`) plus a flat, ordered
+   `Vec<Mapping>` annotated with per-mode membership and `ModeSwitch` scopes.
+3. `resolve_devices()` applies the `--device-name`/`--phys` options (which select a single device in
+   place of the configured ones), and `get_device()` resolves each device path by `name` and optional
+   `phys` (with optional polling) before anything is grabbed.
+4. For every device, `InputMapper::create_mapper(path, mappings)` creates a uinput device mirroring
+   required output capabilities, then exclusively grabs the physical device.
+5. Each `InputMapper::run_mapper()` runs on its own thread: it reads events, transforms keys via the
+   `RemapEngine`, and writes synthetic events to its uinput device with `SYN_REPORT` batching. The
+   mappers are independent, so a chord is only recognized within a single device.
 
 ## Data model (`src/mapping.rs`)
 
