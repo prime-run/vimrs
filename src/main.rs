@@ -52,7 +52,14 @@ enum Command {
         )]
         config_file: PathBuf,
 
-        #[arg(short, long, default_value_t = 2.0)]
+        #[arg(
+            short,
+            long,
+            default_value_t = 0.0,
+            help = "Seconds to wait before grabbing the device. No longer needed: keys that are \
+                    held when evremap starts are adopted automatically, so the default is 0. Only \
+                    useful if you prefer the old behaviour of releasing keys first."
+        )]
         delay: f64,
 
         #[arg(long)]
@@ -167,8 +174,13 @@ fn do_remap(
             )
         })?;
 
-    log::warn!("Short delay: release any keys now!");
-    std::thread::sleep(Duration::from_secs_f64(delay));
+    // Keys held at startup are adopted once the device is grabbed (see
+    // `Remapper::adopt_held_keys`), so there is nothing to wait for by default. A delay can
+    // still be requested explicitly for the old "release your keys first" behaviour.
+    if delay > 0.0 {
+        log::warn!("Short delay: release any keys now!");
+        std::thread::sleep(Duration::from_secs_f64(delay));
+    }
 
     let device_info = get_device(device_name, mapping_config.phys.as_deref(), wait_for_device)?;
 
@@ -192,7 +204,7 @@ fn main() -> Result<()> {
         },
         None => {
             if let Some(config_file) = cli.config_file {
-                do_remap(config_file, 2.0, None, None, false)
+                do_remap(config_file, 0.0, None, None, false)
             } else {
                 Cli::command().print_help()?;
                 println!();
@@ -240,5 +252,16 @@ mod tests {
         assert_eq!(device_name.as_deref(), Some("dev"));
         assert_eq!(phys.as_deref(), Some("p"));
         assert!(wait_for_device);
+    }
+
+    #[test]
+    fn remap_starts_without_delay_by_default() {
+        let cli = Cli::try_parse_from(["evremap", "remap", "foo.toml"]).expect("parse ok");
+
+        let Some(Command::Remap { delay, .. }) = cli.cmd else {
+            panic!("expected 'remap' subcommand");
+        };
+
+        assert_eq!(delay, 0.0, "holding keys at startup is handled, no need to wait");
     }
 }
