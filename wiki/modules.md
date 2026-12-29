@@ -15,13 +15,25 @@ key types, and important functions per module. See `architecture.md` for data fl
 - __Key listing__: `list_keys()` builds all `EV_KEY` codes and sorts (actual printing is not performed).
 - __Device resolution__: `get_device(name, phys, wait_for_device)` optionally polls (1s backoff up to 10s) until attached.
 - __Debug events__: `debug_events(DeviceInfo)` prints key events (code, value) from the physical device.
-- __Remap run__: loads `MappingConfig`, applies CLI overrides for `device_name`/`phys`, delays briefly, resolves device, then starts `InputMapper`.
+- __Remap run__: loads `MappingConfig`, then:
+  - `resolve_devices(config, device_name, phys)` picks the devices to remap. The `--device-name`/`--phys`
+    options select exactly one device and override the config; a lone `--phys` keeps the name of a
+    single-device config and is rejected for multi-device configs.
+  - `resolve_device_infos()` looks every device up *before* any is grabbed, so `--wait-for-device` never
+    leaves an already-grabbed device unread; entries that resolve to the same device are deduplicated.
+  - `run_mappers()` starts one `InputMapper` per device, each on its own thread (every mapper blocks
+    on its own device), and returns with the first error once all of them have stopped.
 
 ## `src/mapping.rs`
 
 - __Key alias__: `type KeyCode = evdev_rs::enums::EV_KEY` (re-exported as `EV_KEY as KeyCode`).
-- __`MappingConfig`__: `{ device_name: Option<String>, phys: Option<String>, mappings: Vec<Mapping> }`.
-  - `from_file(path)`: parses TOML and produces a flat ordered `mappings` vector from:
+- __`DeviceSpec`__: `{ device_name: String, phys: Option<String> }` — one physical device to remap.
+- __`MappingConfig`__: `{ devices: Vec<DeviceSpec>, mappings: Vec<Mapping> }`.
+  - Devices come from either the `[[devices]]` array or the legacy top-level `device_name`/`phys` pair
+    (treated as a single device); combining both forms is a config error. `devices` may be empty when the
+    device is selected on the command line instead.
+  - `from_file(path)` reads the file and delegates to `from_toml(str)`, which parses TOML and produces a
+    flat ordered `mappings` vector from:
     - top-level `[[dual_role]]`, `[[remap]]`, `[[mode_switch]]`
     - per-mode `[modes.<name>]` sections, lifting entries into `mode=Some(name)` (and ModeSwitch `scope=Some(name)`).
 - __`Mapping` enum__ (current):

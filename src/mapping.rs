@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{Context, bail};
 pub use evdev_rs::enums::{EV_KEY as KeyCode, EventCode, EventType};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -12,10 +12,20 @@ fn all_ev_keys() -> Vec<KeyCode> {
         .collect()
 }
 
+/// One physical device that the mappings should be applied to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceSpec {
+    pub device_name: String,
+
+    #[serde(default)]
+    pub phys: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MappingConfig {
-    pub device_name: Option<String>,
-    pub phys: Option<String>,
+    /// The devices to remap. Can be empty when the device is meant to be
+    /// selected on the command line instead.
+    pub devices: Vec<DeviceSpec>,
     pub mappings: Vec<Mapping>,
 }
 
@@ -24,8 +34,12 @@ impl MappingConfig {
         let path = path.as_ref();
         let toml_data = std::fs::read_to_string(path)
             .context(format!("reading toml from {}", path.display()))?;
-        let config_file: ConfigFile =
-            toml::from_str(&toml_data).context(format!("parsing toml from {}", path.display()))?;
+        Self::from_toml(&toml_data).context(format!("parsing toml from {}", path.display()))
+    }
+
+    pub fn from_toml(toml_data: &str) -> anyhow::Result<Self> {
+        let config_file: ConfigFile = toml::from_str(toml_data)?;
+        let devices = config_file.devices()?;
         let mut mappings = vec![];
         for dual in config_file.dual_role {
             mappings.push(dual.into());
@@ -56,7 +70,7 @@ impl MappingConfig {
 
         inject_emergency_default(&mut mappings, has_global_default_switch);
 
-        Ok(Self { device_name: config_file.device_name, phys: config_file.phys, mappings })
+        Ok(Self { devices, mappings })
     }
 }
 
@@ -346,11 +360,15 @@ impl ModeSection {
 
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
+    // Legacy single-device form, kept for compatibility with existing configs.
     #[serde(default)]
     device_name: Option<String>,
 
     #[serde(default)]
     phys: Option<String>,
+
+    #[serde(default)]
+    devices: Vec<DeviceSpec>,
 
     #[serde(default)]
     dual_role: Vec<DualRoleConfig>,
@@ -363,4 +381,135 @@ struct ConfigFile {
 
     #[serde(default)]
     modes: HashMap<String, ModeSection>,
+}
+
+impl ConfigFile {
+    /// Collects the devices to remap from either the `[[devices]]` array or the
+    /// legacy top-level `device_name`/`phys` pair, but not both at once.
+    fn devices(&self) -> anyhow::Result<Vec<DeviceSpec>> {
+        if !self.devices.is_empty() {
+            if self.device_name.is_some() || self.phys.is_some() {
+                bail!(
+                    "the `[[devices]]` array cannot be combined with the top-level `device_name` \
+                     and `phys` keys; move them into a `[[devices]]` entry"
+                );
+            }
+            return Ok(self.devices.clone());
+        }
+
+        // A lone top-level `phys` is not a usable device on its own; it is left
+        // out here and `device_name` then has to be supplied on the command line.
+        match &self.device_name {
+            Some(device_name) => {
+                Ok(vec![DeviceSpec { device_name: device_name.clone(), phys: self.phys.clone() }])
+            },
+            None => Ok(vec![]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(device_name: &str, phys: Option<&str>) -> DeviceSpec {
+        DeviceSpec { device_name: device_name.to_string(), phys: phys.map(str::to_string) }
+    }
+
+    #[test]
+    fn legacy_single_device_still_works() {
+        let config = MappingConfig::from_toml(
+            "device_name = \"AT Translated Set 2 keyboard\"\nphys = \"isa0060/serio0/input0\"\n",
+        )
+        .expect("parse ok");
+
+        assert_eq!(config.devices, vec![spec(
+            "AT Translated Set 2 keyboard",
+            Some("isa0060/serio0/input0")
+        )]);
+    }
+
+    #[test]
+    fn legacy_device_without_phys() {
+        let config = MappingConfig::from_toml("device_name = \"Usb KeyBoard Usb KeyBoard\"\n")
+            .expect("parse ok");
+
+        assert_eq!(config.devices, vec![spec("Usb KeyBoard Usb KeyBoard", None)]);
+    }
+
+    #[test]
+    fn no_device_configured_is_allowed() {
+        // The device may be selected on the command line instead.
+        let config = MappingConfig::from_toml("").expect("parse ok");
+        assert!(config.devices.is_empty());
+    }
+
+    #[test]
+    fn devices_array_keeps_order_and_phys() {
+        let config = MappingConfig::from_toml(
+            r#"
+[[devices]]
+device_name = "RAPOO Rapoo 2.4G Wireless Device"
+phys = "usb-0000:00:14.0-1/input0"
+
+[[devices]]
+device_name = "AT Translated Set 2 keyboard"
+
+[[devices]]
+device_name = "RAPOO Rapoo 2.4G Wireless Device"
+phys = "usb-0000:00:14.0-2/input0"
+"#,
+        )
+        .expect("parse ok");
+
+        assert_eq!(config.devices, vec![
+            spec("RAPOO Rapoo 2.4G Wireless Device", Some("usb-0000:00:14.0-1/input0")),
+            spec("AT Translated Set 2 keyboard", None),
+            spec("RAPOO Rapoo 2.4G Wireless Device", Some("usb-0000:00:14.0-2/input0")),
+        ]);
+    }
+
+    #[test]
+    fn devices_array_does_not_disturb_mappings() {
+        let config = MappingConfig::from_toml(
+            r#"
+[[devices]]
+device_name = "RAPOO Rapoo 2.4G Wireless Device"
+phys = "usb-0000:00:14.0-1/input0"
+
+[[modes.default.remap]]
+input = ["KEY_CAPSLOCK"]
+output = ["KEY_ESC"]
+"#,
+        )
+        .expect("parse ok");
+
+        let remaps = config
+            .mappings
+            .iter()
+            .filter(|m| {
+                matches!(m, Mapping::Remap { input, .. } if input.contains(&KeyCode::KEY_CAPSLOCK))
+            })
+            .count();
+        assert_eq!(remaps, 1);
+    }
+
+    #[test]
+    fn legacy_keys_and_devices_array_cannot_be_mixed() {
+        let err =
+            MappingConfig::from_toml("device_name = \"a\"\n\n[[devices]]\ndevice_name = \"b\"\n")
+                .expect_err("mixing should fail");
+        assert!(err.to_string().contains("[[devices]]"), "{err}");
+
+        let err = MappingConfig::from_toml("phys = \"p\"\n\n[[devices]]\ndevice_name = \"b\"\n")
+            .expect_err("mixing should fail");
+        assert!(err.to_string().contains("[[devices]]"), "{err}");
+    }
+
+    #[test]
+    fn devices_entry_requires_a_name() {
+        let err = MappingConfig::from_toml("[[devices]]\nphys = \"usb-0000:00:14.0-1/input0\"\n")
+            .expect_err("entry without device_name should fail");
+        assert!(err.to_string().contains("device_name"), "{err}");
+    }
 }
